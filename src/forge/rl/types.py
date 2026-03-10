@@ -26,6 +26,8 @@ class Episode:
     generator_logprobs: torch.Tensor | None = None  # [seq_len]
     ref_logprobs: torch.Tensor | None = None  # [seq_len]
     reward: float | None = None
+    reward_model_pred: float | None = None
+    value: float | None = None
     reward_breakdown: dict[str, float] | None = None
     advantage: float | None = None
     loss_mask: torch.Tensor | None = None
@@ -59,6 +61,8 @@ class Episode:
             "response": self.response,
             "target": str(self.target),
             "reward": self.reward,
+            "reward_model_pred": self.reward_model_pred,
+            "value": self.value,
             "advantage": self.advantage,
             "request_len": self.request_len,
             "response_len": self.response_len,

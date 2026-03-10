@@ -24,6 +24,7 @@ from forge.rl.loss.ops import (
     masked_mean,
     pg_ppo_clip,
 )
+from forge.rl.loss.ppo import PPOLoss
 from forge.rl.loss.sapo import pg_soft_gate, SAPOLoss
 from forge.rl.loss.types import AggType, BaseLossConfig, KLType, LossOutput, RatioType
 
@@ -51,6 +52,7 @@ __all__ = [
     # Loss classes
     "GRPOLoss",
     "DAPOLoss",
+    "PPOLoss",
     "GSPOLoss",
     "CISPOLoss",
     "SAPOLoss",

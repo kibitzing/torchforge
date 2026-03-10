@@ -9,6 +9,7 @@
 import asyncio
 import traceback
 import uuid
+from typing import Any
 
 import torch
 import torchstore as ts
@@ -18,6 +19,7 @@ from apps.grpo.grading import MathReward, ThinkingReward
 from forge.actors.generator import Generator
 from forge.actors.reference_model import ReferenceModel
 from forge.actors.replay_buffer import ReplayBuffer
+from forge.actors.scalar_model import ScalarModelActor
 from forge.actors.trainer import TitanTrainer
 from forge.controller.provisioner import init_provisioner, shutdown
 from forge.data_models.completion import Completion
@@ -25,7 +27,7 @@ from forge.observability.metric_actors import get_or_create_metric_logger
 from forge.observability.metrics import record_metric, Reduce
 from forge.observability.perf_tracker import Tracer
 from forge.rl import collate, ComputeAdvantages, Episode, RewardActor
-from forge.rl.loss import DAPOLoss, GRPOLoss
+from forge.rl.loss import CISPOLoss, DAPOLoss, GRPOLoss, GSPOLoss, PPOLoss, SAPOLoss
 from forge.types import LauncherConfig, ProvisionerConfig
 from forge.util.checkpoint import drop_weights
 from forge.util.config import parse
@@ -33,6 +35,33 @@ from forge.util.logging import get_logger
 from omegaconf import DictConfig, OmegaConf
 
 logger = get_logger("INFO")
+
+LOSS_REGISTRY = {
+    "dapo": DAPOLoss,
+    "grpo": GRPOLoss,
+    "gspo": GSPOLoss,
+    "cispo": CISPOLoss,
+    "sapo": SAPOLoss,
+    "ppo": PPOLoss,
+}
+
+
+def build_loss(cfg: DictConfig):
+    """Build loss from config.
+
+    Defaults to DAPO for backward compatibility when `loss` is omitted.
+    """
+    loss_cfg: dict[str, Any] = OmegaConf.to_container(
+        cfg.get("loss", {}), resolve=True
+    )
+    if not isinstance(loss_cfg, dict):
+        raise ValueError(f"Expected `loss` to be a mapping, got {type(loss_cfg)}")
+
+    loss_name = str(loss_cfg.pop("name", "dapo")).lower()
+    if loss_name not in LOSS_REGISTRY:
+        supported = ", ".join(sorted(LOSS_REGISTRY.keys()))
+        raise ValueError(f"Unknown loss '{loss_name}'. Supported: {supported}")
+    return LOSS_REGISTRY[loss_name](**loss_cfg)
 
 
 async def main(cfg: DictConfig):
@@ -68,19 +97,26 @@ async def main(cfg: DictConfig):
         backend_config=metric_logging_cfg, run_config=run_config_for_logging
     )
 
+    algo_cfg = cfg.get("algorithm", {})
+    use_critic = bool(algo_cfg.get("use_critic", False))
+    use_reward_model = bool(algo_cfg.get("use_reward_model", False))
+    reward_model_blend_alpha = float(algo_cfg.get("reward_model_blend_alpha", 0.0))
+    reward_model_blend_alpha = max(0.0, min(1.0, reward_model_blend_alpha))
+
     # ---- Setup loss function ---- #
-    loss_fn = DAPOLoss()
+    loss_fn = build_loss(cfg)
 
     # Fail-fast: Check loss/ref_model compatibility before spawning actors
     uses_ref_model = cfg.get("services", {}).get("ref_model") is not None
-    if uses_ref_model and not isinstance(loss_fn, GRPOLoss):
+    supports_ref_logprobs = isinstance(loss_fn, (GRPOLoss, PPOLoss))
+    if uses_ref_model and not supports_ref_logprobs:
         raise ValueError(
             f"ref_model is configured but {type(loss_fn).__name__} does not use ref_logprobs. "
-            "Either remove the ref_model service config or use GRPOLoss with beta > 0."
+            "Either remove the ref_model service config or use a loss with beta > 0 (e.g., GRPO/PPO)."
         )
-    if isinstance(loss_fn, GRPOLoss) and loss_fn.beta > 0 and not uses_ref_model:
+    if supports_ref_logprobs and loss_fn.beta > 0 and not uses_ref_model:
         raise ValueError(
-            f"GRPOLoss with beta={loss_fn.beta} requires ref_logprobs, but ref_model is not configured. "
+            f"{type(loss_fn).__name__} with beta={loss_fn.beta} requires ref_logprobs, but ref_model is not configured. "
             "Either add ref_model to services config or set beta=0."
         )
 
@@ -88,6 +124,26 @@ async def main(cfg: DictConfig):
 
     async def noop():
         return None
+
+    uses_critic_model = cfg.get("services", {}).get("critic_model") is not None
+    if use_critic and not uses_critic_model:
+        raise ValueError(
+            "algorithm.use_critic=True but services.critic_model is not configured."
+        )
+    if use_critic and cfg.get("critic_model", None) is None:
+        raise ValueError(
+            "algorithm.use_critic=True but critic_model config is not provided."
+        )
+
+    uses_reward_model = cfg.get("services", {}).get("reward_model") is not None
+    if use_reward_model and not uses_reward_model:
+        raise ValueError(
+            "algorithm.use_reward_model=True but services.reward_model is not configured."
+        )
+    if use_reward_model and cfg.get("reward_model", None) is None:
+        raise ValueError(
+            "algorithm.use_reward_model=True but reward_model config is not provided."
+        )
 
     (
         dataloader,
@@ -97,6 +153,8 @@ async def main(cfg: DictConfig):
         compute_advantages,
         ref_model,
         reward_actor,
+        critic_model,
+        reward_model,
     ) = await asyncio.gather(
         DatasetActor.options(**cfg.actors.dataset).as_actor(**cfg.dataset),
         Generator.options(**cfg.services.generator).as_service(**cfg.generator),
@@ -114,6 +172,20 @@ async def main(cfg: DictConfig):
         ),
         RewardActor.options(**cfg.services.reward_actor).as_service(
             reward_functions=[MathReward(), ThinkingReward()]
+        ),
+        (
+            ScalarModelActor.options(**cfg.services.critic_model).as_service(
+                **cfg.critic_model
+            )
+            if use_critic and uses_critic_model
+            else noop()
+        ),
+        (
+            ScalarModelActor.options(**cfg.services.reward_model).as_service(
+                **cfg.reward_model
+            )
+            if use_reward_model and uses_reward_model
+            else noop()
         ),
     )
 
@@ -164,6 +236,8 @@ async def main(cfg: DictConfig):
             )
             seq_len = max_req_tokens + max_res_tokens
 
+            raw_rewards: list[float] = []
+
             for i, response in enumerate(responses):
                 # Validate logprobs exist
                 if response.logprobs is None:
@@ -209,6 +283,7 @@ async def main(cfg: DictConfig):
                 ) = await reward_actor.evaluate_response.route(
                     prompt=prompt, response=response.text, target=target
                 )
+                raw_rewards.append(episode.reward)
                 episodes.append(episode)
 
                 # Build input_ids for reference logprobs
@@ -232,6 +307,35 @@ async def main(cfg: DictConfig):
                     "episode/min_response_tokens", response_tokens, Reduce.MIN
                 )
 
+            t.step("reward_evaluation")
+
+            # Optionally use a learned reward model prediction.
+            if reward_model is not None:
+                rm_preds = await reward_model.predict.route(input_ids)
+                rm_preds = rm_preds.tolist()
+                for i, episode in enumerate(episodes):
+                    pred = float(rm_preds[i])
+                    episode.reward_model_pred = pred
+                    episode.reward_breakdown["RewardModelPred"] = pred
+                    episode.reward = (
+                        (1.0 - reward_model_blend_alpha) * raw_rewards[i]
+                        + reward_model_blend_alpha * pred
+                    )
+                rm_stats = await reward_model.update.route(
+                    input_ids=input_ids,
+                    targets=torch.tensor(raw_rewards, dtype=torch.float32),
+                )
+                record_metric(
+                    "reward_model/train/loss",
+                    rm_stats["loss"],
+                    Reduce.MEAN,
+                )
+                record_metric(
+                    "reward_model/predict/mean",
+                    rm_stats["pred_mean"],
+                    Reduce.MEAN,
+                )
+
             # Drop entire group if reward std-dev is very small (no learning signal)
             rewards = [e.reward for e in episodes]
             rewards_std = torch.std(torch.tensor(rewards))
@@ -244,11 +348,8 @@ async def main(cfg: DictConfig):
                 Reduce.SUM,
             )
             if is_low_variance:
-
                 del input_ids, episodes
                 continue
-
-            t.step("reward_evaluation")
 
             # Compute ref_logprobs only if ref_model is configured
             if ref_model is not None:
@@ -262,9 +363,37 @@ async def main(cfg: DictConfig):
 
                 del ref_logprobs
 
-            del input_ids
+            # Compute advantages:
+            # - If critic is enabled, use reward - value baseline.
+            # - Otherwise, keep original group-relative advantages.
+            if critic_model is not None:
+                values = await critic_model.predict.route(input_ids)
+                values = values.float()
+                rewards_t = torch.tensor([e.reward for e in episodes], dtype=torch.float32)
+                advantages_t = rewards_t - values
+                advantages_t = (advantages_t - advantages_t.mean()) / (
+                    advantages_t.std() + 1e-4
+                )
+                advantages = advantages_t.tolist()
 
-            advantages = await compute_advantages.compute.call_one(episodes)
+                for i, episode in enumerate(episodes):
+                    episode.value = float(values[i].item())
+
+                critic_stats = await critic_model.update.route(
+                    input_ids=input_ids,
+                    targets=rewards_t,
+                )
+                record_metric("critic/train/loss", critic_stats["loss"], Reduce.MEAN)
+                record_metric(
+                    "critic/predict/mean", critic_stats["pred_mean"], Reduce.MEAN
+                )
+                record_metric(
+                    "critic/target/mean", critic_stats["target_mean"], Reduce.MEAN
+                )
+            else:
+                advantages = await compute_advantages.compute.call_one(episodes)
+
+            del input_ids
             num_truncated = 0
             for episode, advantage in zip(episodes, advantages):
                 episode.advantage = advantage

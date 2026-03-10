@@ -13,6 +13,27 @@ compile: true # Enable torch.compile for trainer/ref_model, and CUDA graphs for 
 # Main loop configuration
 rollout_threads: 1   # Recommended to set equal to generator.num_replicas
 
+# Optional learned components (verl-style)
+algorithm:
+  use_critic: false
+  use_reward_model: false
+  # If reward model is enabled, final reward = (1-alpha)*rule_reward + alpha*pred_reward
+  reward_model_blend_alpha: 0.0
+
+critic_model:
+  num_buckets: 8192
+  hidden_dim: 128
+  lr: 1e-3
+  weight_decay: 0.0
+  device: auto
+
+reward_model:
+  num_buckets: 8192
+  hidden_dim: 128
+  lr: 1e-3
+  weight_decay: 0.0
+  device: auto
+
 
 # Observability configuration
 metric_logging:
@@ -136,6 +157,16 @@ services:
     num_replicas: 1
     mesh_name: reward_actor
     with_gpus: false
+  # critic_model:
+  #   procs: 1
+  #   num_replicas: 1
+  #   mesh_name: critic_model
+  #   with_gpus: false
+  # reward_model:
+  #   procs: 1
+  #   num_replicas: 1
+  #   mesh_name: reward_model
+  #   with_gpus: false
 
 actors:
   dataset:

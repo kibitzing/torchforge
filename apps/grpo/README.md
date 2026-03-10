@@ -45,7 +45,7 @@ Since each can covers 2 square meters, we need to divide the total wall area by 
 python -m apps.grpo.main --config apps/grpo/llama3_8b.yaml
 ```
 
-**Qwen3 1.7B** (NOTE: Qwen3 is already saturated on GSM8K, so rewards will **not** increase. Requires 3 GPUs, not optimized):
+**Qwen3 1.7B** (NOTE: Qwen3 is already saturated on GSM8K, so rewards will **not** increase. Requires 2 GPUs, not optimized):
 ```bash
 python -m apps.grpo.main --config apps/grpo/qwen3_1_7b.yaml
 ```
@@ -62,3 +62,69 @@ For **Llama 3.1 8B**, training rewards should rise above 0.8 within the first fe
 - `qwen3_1_7b.yaml` - Qwen3 1.7B
 - `qwen3_8b.yaml` - Qwen3 8B
 - `qwen3_32b.yaml` - Qwen3 32B
+
+## Loss Selection
+
+`apps/grpo/main.py` supports configurable policy losses via `loss.name`:
+
+- `dapo` (default)
+- `ppo`
+- `grpo`
+- `gspo`
+- `cispo`
+- `sapo`
+
+Example PPO configuration:
+
+```yaml
+loss:
+  name: ppo
+  clip_low: 0.2
+  clip_high: 0.2
+  beta: 0.0
+  agg_type: token_mean
+```
+
+If `beta > 0` for `ppo`/`grpo`, you must enable `services.ref_model`.
+
+## Optional Critic / Reward Model
+
+`apps/grpo/main.py` now supports optional learned scalar models:
+
+- `algorithm.use_critic: true`: learns a value baseline and computes
+  advantage as normalized `(reward - value)`.
+- `algorithm.use_reward_model: true`: learns reward prediction from
+  token IDs and can blend prediction into training reward.
+
+Example:
+
+```yaml
+algorithm:
+  use_critic: true
+  use_reward_model: true
+  reward_model_blend_alpha: 0.2
+
+critic_model:
+  num_buckets: 8192
+  hidden_dim: 128
+  lr: 1e-3
+  device: auto
+
+reward_model:
+  num_buckets: 8192
+  hidden_dim: 128
+  lr: 1e-3
+  device: auto
+
+services:
+  critic_model:
+    procs: 1
+    num_replicas: 1
+    with_gpus: false
+    mesh_name: critic_model
+  reward_model:
+    procs: 1
+    num_replicas: 1
+    with_gpus: false
+    mesh_name: reward_model
+```
